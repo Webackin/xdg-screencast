@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Rust Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux PipeWire & Clang build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install workspace Node dependencies
+        run: npm install
+
+      - name: Run cargo test --workspace
+        run: cargo test --workspace --verbose
+
+  build:
+    name: Build Native Addons (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            arch_slug: linux-x64-gnu
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            arch_slug: linux-arm64-gnu
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux PipeWire & Clang build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev \
+            libclang-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install workspace Node dependencies
+        run: npm install
+
+      - name: Build xdg-screencast native addon
+        working-directory: packages/xdg-screencast
+        run: npx napi build --platform --release --target ${{ matrix.target }}
+
+      - name: Build xdg-screencast-frames native addon
+        working-directory: packages/xdg-screencast-frames
+        run: npx napi build --platform --release --js binding.js --dts binding.d.ts --target ${{ matrix.target }}
+
+      - name: Verify both packages load in Node.js and emit .d.ts
+        run: |
+          test -f packages/xdg-screencast/index.d.ts
+          test -f packages/xdg-screencast-frames/binding.d.ts
+          test -f packages/xdg-screencast-frames/index.d.ts
+          node -e "
+            const portal = require('./packages/xdg-screencast');
+            const frames = require('./packages/xdg-screencast-frames');
+            console.log('xdg-screencast:', Object.keys(portal));
+            console.log('xdg-screencast-frames:', Object.keys(frames));
+          "
+
+      - name: Upload xdg-screencast artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xdg-screencast-${{ matrix.arch_slug }}
+          path: |
+            packages/xdg-screencast/*.node
+            packages/xdg-screencast/index.js
+            packages/xdg-screencast/index.d.ts
+
+      - name: Upload xdg-screencast-frames artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xdg-screencast-frames-${{ matrix.arch_slug }}
+          path: |
+            packages/xdg-screencast-frames/*.node
+            packages/xdg-screencast-frames/binding.js
+            packages/xdg-screencast-frames/binding.d.ts
+
+  prepare-npm:
+    name: Prepare npm Packages
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install workspace Node dependencies
+        run: npm install
+
+      - name: Download built xdg-screencast artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: xdg-screencast-linux-*
+          path: packages/xdg-screencast
+          merge-multiple: true
+
+      - name: Download built xdg-screencast-frames artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: xdg-screencast-frames-linux-*
+          path: packages/xdg-screencast-frames
+          merge-multiple: true
+
+      - name: Prepare napi-rs npm platform packages
+        run: |
+          (cd packages/xdg-screencast && npx napi create-npm-dirs && npx napi artifacts --output-dir . --npm-dir ./npm)
+          (cd packages/xdg-screencast-frames && npx napi create-npm-dirs && npx napi artifacts --output-dir . --npm-dir ./npm)
+
+      - name: Validate npm pack dry-run
+        run: |
+          npm pack --dry-run --workspace=xdg-screencast
+          npm pack --dry-run --workspace=xdg-screencast-frames
+
+      - name: Publish packages to npm (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v') && env.NPM_TOKEN != ''
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for dir in packages/xdg-screencast/npm/*; do
+            npm publish "$dir" --access public || true
+          done
+          npm publish packages/xdg-screencast --access public
+          for dir in packages/xdg-screencast-frames/npm/*; do
+            npm publish "$dir" --access public || true
+          done
+          npm publish packages/xdg-screencast-frames --access public
+

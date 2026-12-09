@@ -1,0 +1,52 @@
+{
+  "name": "xdg-screencast",
+  "version": "0.1.0",
+  "description": "Native Node.js addon in Rust for Linux XDG Desktop Portal ScreenCast session negotiation via D-Bus",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "license": "MIT",
+  "os": [
+    "linux"
+  ],
+  "engines": {
+    "node": ">= 18"
+  },
+  "napi": {
+    "binaryName": "xdg-screencast",
+    "packageName": "xdg-screencast",
+    "targets": [
+      "x86_64-unknown-linux-gnu",
+      "aarch64-unknown-linux-gnu"
+    ]
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform",
+    "artifacts": "napi artifacts",
+    "prepublishOnly": "napi prepublish -t npm",
+    "test": "cargo test -p xdg-screencast"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.11.1"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "LICENSE"
+  ],
+  "keywords": [
+    "wayland",
+    "screencast",
+    "xdg-desktop-portal",
+    "dbus",
+    "linux",
+    "rust",
+    "napi"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Webackin/xdg-screencast.git",
+    "directory": "packages/xdg-screencast"
+  }
+}
+

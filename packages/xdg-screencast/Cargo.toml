@@ -1,0 +1,23 @@
+[package]
+name = "xdg-screencast"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Node.js addon in Rust for Linux XDG Desktop Portal ScreenCast session negotiation via D-Bus"
+keywords = ["wayland", "screencast", "xdg-desktop-portal", "dbus", "napi"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi.workspace = true
+napi-derive.workspace = true
+ashpd.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true
+

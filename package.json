@@ -1,0 +1,25 @@
+{
+  "name": "xdg-screencast-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">= 18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Webackin/xdg-screencast.git"
+  },
+  "scripts": {
+    "build": "npm run build --workspace=xdg-screencast && npm run build --workspace=xdg-screencast-frames",
+    "build:debug": "npm run build:debug --workspace=xdg-screencast && npm run build:debug --workspace=xdg-screencast-frames",
+    "test": "cargo test --workspace"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.11.1"
+  }
+}
+

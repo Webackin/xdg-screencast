@@ -1,0 +1,24 @@
+[package]
+name = "xdg-screencast-frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Node.js addon in Rust for multi-monitor PipeWire frame capture and on-demand PNG encoding"
+keywords = ["wayland", "screencast", "pipewire", "png", "napi"]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi.workspace = true
+napi-derive.workspace = true
+tokio.workspace = true
+pipewire.workspace = true
+libspa.workspace = true
+png.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+napi-build.workspace = true
+

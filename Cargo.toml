@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "packages/xdg-screencast",
+    "packages/xdg-screencast-frames",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/Webackin/xdg-screencast"
+
+[workspace.dependencies]
+napi = { version = "3", features = ["napi8", "async"] }
+napi-derive = "3"
+napi-build = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+thiserror = "2"
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+futures-util = "0.3"
+pipewire = "0.10"
+libspa = "0.10"
+png = "0.18"
+
+[profile.release]
+lto = true
+strip = "symbols"
+
