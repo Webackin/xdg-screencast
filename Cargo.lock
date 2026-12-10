@@ -1122,6 +1122,7 @@ dependencies = [
 name = "xdg-screencast-frames"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libspa",
  "napi",
  "napi-build",

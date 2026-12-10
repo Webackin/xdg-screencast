@@ -15,7 +15,6 @@ pub enum PortalScreencastError {
 
     /// The portal session has been closed or revoked.
     #[error("Session closed: {0}")]
-    #[allow(dead_code)]
     SessionClosed(String),
 }
 

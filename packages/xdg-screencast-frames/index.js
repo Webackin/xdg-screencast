@@ -135,20 +135,65 @@ async function createScreencastSession(options) {
 }
 
 let activeSession = null;
+let sessionGeneration = 0;
+let sessionTransition = Promise.resolve();
+let activeClosePromise = null;
+
+function enqueueSessionTransition(fn) {
+  const next = sessionTransition.then(fn, fn);
+  sessionTransition = next.catch(() => {});
+  return next;
+}
+
+async function closeActiveSession(session) {
+  const closing = session.close();
+  activeClosePromise = closing;
+  try {
+    await closing;
+  } finally {
+    if (activeClosePromise === closing) {
+      activeClosePromise = null;
+    }
+  }
+}
 
 /**
  * Starts (or replaces) the singleton Wayland ScreenCast session and returns its metadata.
  */
 async function startSession(options) {
-  if (activeSession) {
-    await stopSession();
-  }
-  const session = await createScreencastSession(options);
-  activeSession = session;
-  return {
-    streams: session.streams,
-    restoreToken: session.restoreToken,
-  };
+  const myGeneration = ++sessionGeneration;
+  return enqueueSessionTransition(async () => {
+    if (activeSession) {
+      const prev = activeSession;
+      activeSession = null;
+      await closeActiveSession(prev);
+    } else if (activeClosePromise) {
+      await activeClosePromise.catch(() => {});
+    }
+
+    if (myGeneration !== sessionGeneration) {
+      throw new Error('[SESSION_CLOSED] Session start cancelled or superseded');
+    }
+
+    const session = await createScreencastSession(options);
+
+    if (myGeneration !== sessionGeneration) {
+      await session.close().catch(() => {});
+      throw new Error('[SESSION_CLOSED] Session stopped while starting');
+    }
+
+    if (activeSession) {
+      const prev = activeSession;
+      activeSession = null;
+      await closeActiveSession(prev).catch(() => {});
+    }
+
+    activeSession = session;
+    return {
+      streams: session.streams,
+      restoreToken: session.restoreToken,
+    };
+  });
 }
 
 /**
@@ -181,12 +226,14 @@ async function getSessionStatus() {
  * Stops the active singleton ScreenCast session and releases all PipeWire and portal resources.
  */
 async function stopSession() {
-  if (!activeSession) {
-    return;
-  }
-  const session = activeSession;
+  sessionGeneration += 1;
+  const current = activeSession;
   activeSession = null;
-  await session.close();
+  if (current) {
+    await closeActiveSession(current);
+  } else if (activeClosePromise) {
+    await activeClosePromise;
+  }
 }
 
 module.exports = {

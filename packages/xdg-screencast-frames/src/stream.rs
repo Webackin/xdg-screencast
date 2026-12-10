@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::io::Cursor;
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -36,14 +36,18 @@ pub fn dup_pipewire_fd(raw_fd: i32) -> Result<OwnedFd, FrameCaptureError> {
         )));
     }
 
-    // SAFETY: We reject negative descriptors above and immediately duplicate with `try_clone_to_owned`
-    // (`fcntl(F_DUPFD_CLOEXEC)`), which returns `EBADF` cleanly if `raw_fd` is not an open FD.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
-    borrowed.try_clone_to_owned().map_err(|err| {
-        FrameCaptureError::StreamError(format!(
-            "Failed to duplicate PipeWire file descriptor {raw_fd}: {err}"
-        ))
-    })
+    // Duplicate directly via `fcntl(F_DUPFD_CLOEXEC)` so invalid or closed raw FDs fail
+    // cleanly with `EBADF` instead of violating `BorrowedFd::borrow_raw` preconditions.
+    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(FrameCaptureError::StreamError(format!(
+            "Failed to duplicate PipeWire file descriptor {raw_fd}: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returned a newly allocated, non-negative, owned FD.
+    Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) })
 }
 
 /// Lifecycle state of an individual PipeWire monitor stream.

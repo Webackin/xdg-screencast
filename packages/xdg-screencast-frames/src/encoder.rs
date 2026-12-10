@@ -90,7 +90,12 @@ pub fn convert_to_rgba(frame: &RawFrame) -> Result<Vec<u8>, FrameCaptureError> {
 
         match frame.format {
             PixelFormat::Bgrx => {
-                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (src, dst) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst[0] = src[2];
                     dst[1] = src[1];
                     dst[2] = src[0];
@@ -98,7 +103,12 @@ pub fn convert_to_rgba(frame: &RawFrame) -> Result<Vec<u8>, FrameCaptureError> {
                 }
             }
             PixelFormat::Bgra => {
-                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (src, dst) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst[0] = src[2];
                     dst[1] = src[1];
                     dst[2] = src[0];
@@ -106,7 +116,12 @@ pub fn convert_to_rgba(frame: &RawFrame) -> Result<Vec<u8>, FrameCaptureError> {
                 }
             }
             PixelFormat::Rgbx => {
-                for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                for (src, dst) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                {
                     dst[0] = src[0];
                     dst[1] = src[1];
                     dst[2] = src[2];

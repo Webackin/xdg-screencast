@@ -55,6 +55,7 @@ pub struct PortalSessionCore {
     dbus_closed: AtomicBool,
     closed_reason: Arc<Mutex<Option<String>>>,
     closed_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    tokio_handle: Option<tokio::runtime::Handle>,
 }
 
 impl PortalSessionCore {
@@ -104,6 +105,7 @@ impl PortalSessionCore {
 
 impl Drop for PortalSessionCore {
     fn drop(&mut self) {
+        let was_closed = self.closed.swap(true, Ordering::SeqCst);
         self.fd_raw.store(-1, Ordering::SeqCst);
         if let Ok(mut fd_guard) = self.pw_fd.lock() {
             fd_guard.take();
@@ -111,6 +113,14 @@ impl Drop for PortalSessionCore {
         if let Ok(mut task_guard) = self.closed_task.lock() {
             if let Some(handle) = task_guard.take() {
                 handle.abort();
+            }
+        }
+        if !self.dbus_closed.swap(true, Ordering::SeqCst) && !was_closed {
+            if let Some(ref handle) = self.tokio_handle {
+                let session = Arc::clone(&self.session);
+                handle.spawn(async move {
+                    let _ = session.close().await;
+                });
             }
         }
     }
@@ -261,6 +271,17 @@ pub async fn start_portal_session(
         }
     };
 
+    if closed.load(Ordering::SeqCst) {
+        closed_task.abort();
+        drop(pw_fd);
+        let reason = closed_reason
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|| "Portal session closed during initialization".into());
+        return Err(PortalScreencastError::SessionClosed(reason));
+    }
+
     let fd_raw = pw_fd.as_raw_fd();
 
     Ok(PortalSessionCore {
@@ -273,6 +294,7 @@ pub async fn start_portal_session(
         dbus_closed: AtomicBool::new(false),
         closed_reason,
         closed_task: Mutex::new(Some(closed_task)),
+        tokio_handle: tokio::runtime::Handle::try_current().ok(),
     })
 }
 

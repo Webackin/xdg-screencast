@@ -129,7 +129,9 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Install workspace Node dependencies
-        run: npm install
+        env:
+          NPM_CONFIG_USERCONFIG: /dev/null
+        run: npm ci
 
       - name: Download built xdg-screencast artifacts
         uses: actions/download-artifact@v4
