@@ -167,6 +167,6 @@ jobs:
             echo "Error: NPM_TOKEN secret is missing; cannot publish to npm." >&2
             exit 1
           fi
-          npm publish packages/xdg-screencast --access public
-          npm publish packages/xdg-screencast-frames --access public
+          (cd packages/xdg-screencast && npm publish --access public)
+          (cd packages/xdg-screencast-frames && npm publish --access public)
 
