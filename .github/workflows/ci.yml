@@ -147,15 +147,23 @@ jobs:
           path: packages/xdg-screencast-frames
           merge-multiple: true
 
-      - name: Prepare napi-rs npm platform packages
+      - name: Verify bundled native binaries and bindings
         run: |
-          (cd packages/xdg-screencast && npx napi create-npm-dirs && npx napi artifacts --output-dir . --npm-dir ./npm)
-          (cd packages/xdg-screencast-frames && npx napi create-npm-dirs && npx napi artifacts --output-dir . --npm-dir ./npm)
+          test -f packages/xdg-screencast/xdg-screencast.linux-x64-gnu.node
+          test -f packages/xdg-screencast/xdg-screencast.linux-arm64-gnu.node
+          test -f packages/xdg-screencast/index.js
+          test -f packages/xdg-screencast/index.d.ts
+          test -f packages/xdg-screencast-frames/xdg-screencast-frames.linux-x64-gnu.node
+          test -f packages/xdg-screencast-frames/xdg-screencast-frames.linux-arm64-gnu.node
+          test -f packages/xdg-screencast-frames/binding.js
+          test -f packages/xdg-screencast-frames/binding.d.ts
+          test -f packages/xdg-screencast-frames/index.js
+          test -f packages/xdg-screencast-frames/index.d.ts
 
       - name: Validate npm pack dry-run
         run: |
-          npm pack --dry-run --ignore-scripts --workspace=xdg-screencast
-          npm pack --dry-run --ignore-scripts --workspace=xdg-screencast-frames
+          npm pack --dry-run --workspace=xdg-screencast
+          npm pack --dry-run --workspace=xdg-screencast-frames
 
       - name: Publish packages to npm (on version tag)
         if: startsWith(github.ref, 'refs/tags/v')

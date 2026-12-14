@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "xdg-screencast"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ashpd",
  "futures-util",
@@ -1120,7 +1120,7 @@ dependencies = [
 
 [[package]]
 name = "xdg-screencast-frames"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "libspa",

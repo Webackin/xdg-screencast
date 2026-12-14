@@ -1,6 +1,6 @@
 {
   "name": "xdg-screencast-frames",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Native Node.js addon in Rust for multi-monitor PipeWire frame capture and on-demand PNG encoding",
   "main": "index.js",
   "types": "index.d.ts",
@@ -8,11 +8,15 @@
   "os": [
     "linux"
   ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
   "engines": {
     "node": ">= 18"
   },
   "dependencies": {
-    "xdg-screencast": "^0.1.0"
+    "xdg-screencast": "^0.1.1"
   },
   "napi": {
     "binaryName": "xdg-screencast-frames",
@@ -25,8 +29,6 @@
   "scripts": {
     "build": "napi build --platform --release --js binding.js --dts binding.d.ts",
     "build:debug": "napi build --platform --js binding.js --dts binding.d.ts",
-    "artifacts": "napi artifacts",
-    "prepublishOnly": "napi prepublish -t npm --no-gh-release",
     "test": "cargo test -p xdg-screencast-frames"
   },
   "devDependencies": {
@@ -37,6 +39,7 @@
     "index.d.ts",
     "binding.js",
     "binding.d.ts",
+    "*.node",
     "LICENSE"
   ],
   "keywords": [
