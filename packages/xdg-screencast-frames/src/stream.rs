@@ -1,6 +1,8 @@
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::Cursor;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -48,6 +50,52 @@ pub fn dup_pipewire_fd(raw_fd: i32) -> Result<OwnedFd, FrameCaptureError> {
 
     // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` returned a newly allocated, non-negative, owned FD.
     Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) })
+}
+
+/// Validates that the stream list is non-empty and contains no duplicate PipeWire node IDs.
+pub fn validate_unique_node_ids(node_ids: &[u32]) -> Result<(), FrameCaptureError> {
+    if node_ids.is_empty() {
+        return Err(FrameCaptureError::StreamError(
+            "Cannot connect PipeWire streams: streams list is empty".into(),
+        ));
+    }
+
+    let mut seen = HashSet::with_capacity(node_ids.len());
+    for &node_id in node_ids {
+        if !seen.insert(node_id) {
+            return Err(FrameCaptureError::StreamError(format!(
+                "Duplicate PipeWire stream nodeId {node_id}"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Guards a C FFI callback against Rust unwinding across `libpipewire` boundaries,
+/// which would otherwise abort the host process (`SIGABRT`).
+fn guard_ffi_callback<F: FnOnce()>(
+    pool: Option<&Rc<RefCell<StreamPool>>>,
+    node_id: Option<u32>,
+    f: F,
+) {
+    if catch_unwind(AssertUnwindSafe(f)).is_err() {
+        if let Some(pool_rc) = pool {
+            if let Ok(mut pool_mut) = pool_rc.try_borrow_mut() {
+                let msg = "Internal panic inside PipeWire callback".to_string();
+                if let Some(id) = node_id {
+                    if let Some(slot) = pool_mut.slot_mut(id) {
+                        slot.on_state_change(StreamLifecycleState::Error(msg));
+                    }
+                } else {
+                    for slot in &mut pool_mut.slots {
+                        slot.on_state_change(StreamLifecycleState::Error(msg.clone()));
+                    }
+                }
+                pool_mut.try_resolve_pending();
+            }
+        }
+    }
 }
 
 /// Lifecycle state of an individual PipeWire monitor stream.
@@ -311,9 +359,14 @@ impl StreamPool {
                     }
                     return;
                 }
-                StreamLifecycleState::Error(_) => {
-                    let err = evaluate_capture_batch(&self.slots, &self.expected_node_ids)
-                        .expect_err("error state must fail batch evaluation");
+                StreamLifecycleState::Error(msg) => {
+                    let err = match evaluate_capture_batch(&self.slots, &self.expected_node_ids) {
+                        Err(err) => err,
+                        Ok(_) => FrameCaptureError::StreamError(format!(
+                            "PipeWire stream {} entered error state: {}",
+                            slot.node_id, msg
+                        )),
+                    };
                     for pending in self.pending_captures.drain(..) {
                         let _ = pending.reply.send(Err(err.clone()));
                     }
@@ -334,9 +387,14 @@ impl StreamPool {
         let mut remaining = Vec::with_capacity(self.pending_captures.len());
         for pending in self.pending_captures.drain(..) {
             if now >= pending.deadline {
-                let err = evaluate_capture_batch(&self.slots, &self.expected_node_ids)
-                    .expect_err("timed-out batch must not be complete");
-                let _ = pending.reply.send(Err(err));
+                match evaluate_capture_batch(&self.slots, &self.expected_node_ids) {
+                    Ok(frames) => {
+                        let _ = pending.reply.send(Ok(frames));
+                    }
+                    Err(err) => {
+                        let _ = pending.reply.send(Err(err));
+                    }
+                }
             } else {
                 remaining.push(pending);
             }
@@ -381,11 +439,7 @@ impl PipeWireManager {
         portal_closed_reason: Arc<Mutex<Option<String>>>,
         capture_timeout: Duration,
     ) -> Result<Self, FrameCaptureError> {
-        if node_ids.is_empty() {
-            return Err(FrameCaptureError::StreamError(
-                "Cannot start PipeWireManager without streams".into(),
-            ));
-        }
+        validate_unique_node_ids(&node_ids)?;
 
         let (pw_sender, pw_receiver) = pw::channel::channel::<PwCommand>();
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), FrameCaptureError>>();
@@ -587,7 +641,12 @@ fn run_pipewire_loop(
     let _timeout_timer = {
         let pool = Rc::clone(&pool);
         let timer = mainloop.loop_().add_timer(move |_| {
-            pool.borrow_mut().try_resolve_pending();
+            let pool_rc = Rc::clone(&pool);
+            guard_ffi_callback(Some(&pool_rc), None, || {
+                if let Ok(mut pool_mut) = pool.try_borrow_mut() {
+                    pool_mut.try_resolve_pending();
+                }
+            });
         });
         timer.update_timer(Some(TIMEOUT_POLL_INTERVAL), Some(TIMEOUT_POLL_INTERVAL));
         timer
@@ -597,75 +656,88 @@ fn run_pipewire_loop(
         let mainloop = mainloop.clone();
         let pool = Rc::clone(&pool);
         let portal_closed = Arc::clone(&portal_closed);
-        move |cmd| match cmd {
-            PwCommand::CaptureAll { reply } => {
-                if portal_closed.load(Ordering::SeqCst) {
-                    let reason = pool.borrow().closed_reason_text();
-                    let _ = reply.send(Err(FrameCaptureError::SessionClosed(reason)));
-                    return;
-                }
+        move |cmd| {
+            let pool_rc = Rc::clone(&pool);
+            guard_ffi_callback(Some(&pool_rc), None, || match cmd {
+                PwCommand::CaptureAll { reply } => {
+                    if portal_closed.load(Ordering::SeqCst) {
+                        let reason = pool
+                            .try_borrow()
+                            .map(|p| p.closed_reason_text())
+                            .unwrap_or_else(|_| "Portal session was closed or revoked".into());
+                        let _ = reply.send(Err(FrameCaptureError::SessionClosed(reason)));
+                        return;
+                    }
 
-                let mut pool_mut = pool.borrow_mut();
-                match evaluate_capture_batch(&pool_mut.slots, &pool_mut.expected_node_ids) {
-                    Ok(frames) => {
-                        let _ = reply.send(Ok(frames));
-                    }
-                    Err(FrameCaptureError::SessionClosed(msg)) => {
-                        let _ = reply.send(Err(FrameCaptureError::SessionClosed(msg)));
-                    }
-                    Err(FrameCaptureError::StreamError(msg)) => {
-                        let _ = reply.send(Err(FrameCaptureError::StreamError(msg)));
-                    }
-                    Err(other_err) => {
-                        let has_errored = pool_mut
-                            .slots
-                            .iter()
-                            .any(|s| matches!(s.state, StreamLifecycleState::Error(_)));
-                        if has_errored {
-                            let _ = reply.send(Err(other_err));
-                        } else {
-                            pool_mut.pending_captures.push(PendingCapture {
-                                deadline: Instant::now() + capture_timeout,
-                                reply,
-                            });
+                    let Ok(mut pool_mut) = pool.try_borrow_mut() else {
+                        let _ = reply.send(Err(FrameCaptureError::StreamError(
+                            "PipeWire stream pool is temporarily busy".into(),
+                        )));
+                        return;
+                    };
+                    match evaluate_capture_batch(&pool_mut.slots, &pool_mut.expected_node_ids) {
+                        Ok(frames) => {
+                            let _ = reply.send(Ok(frames));
+                        }
+                        Err(FrameCaptureError::SessionClosed(msg)) => {
+                            let _ = reply.send(Err(FrameCaptureError::SessionClosed(msg)));
+                        }
+                        Err(FrameCaptureError::StreamError(msg)) => {
+                            let _ = reply.send(Err(FrameCaptureError::StreamError(msg)));
+                        }
+                        Err(other_err) => {
+                            let has_errored = pool_mut
+                                .slots
+                                .iter()
+                                .any(|s| matches!(s.state, StreamLifecycleState::Error(_)));
+                            if has_errored {
+                                let _ = reply.send(Err(other_err));
+                            } else {
+                                pool_mut.pending_captures.push(PendingCapture {
+                                    deadline: Instant::now() + capture_timeout,
+                                    reply,
+                                });
+                            }
                         }
                     }
                 }
-            }
-            PwCommand::GetStatus { reply } => {
-                let statuses = pool
-                    .borrow()
-                    .slots
-                    .iter()
-                    .map(StreamFrameSlot::to_status_snapshot)
-                    .collect();
-                let _ = reply.send(statuses);
-            }
-            PwCommand::NotifyPortalClosed { reason } => {
-                let mut pool_mut = pool.borrow_mut();
-                if let Some(r) = reason {
-                    if let Ok(mut guard) = pool_mut.portal_closed_reason.lock() {
-                        *guard = Some(r);
+                PwCommand::GetStatus { reply } => {
+                    if let Ok(pool_ref) = pool.try_borrow() {
+                        let statuses = pool_ref
+                            .slots
+                            .iter()
+                            .map(StreamFrameSlot::to_status_snapshot)
+                            .collect();
+                        let _ = reply.send(statuses);
                     }
                 }
-                pool_mut.portal_closed.store(true, Ordering::SeqCst);
-                for slot in &mut pool_mut.slots {
-                    slot.on_state_change(StreamLifecycleState::Closed);
+                PwCommand::NotifyPortalClosed { reason } => {
+                    if let Ok(mut pool_mut) = pool.try_borrow_mut() {
+                        if let Some(r) = reason {
+                            if let Ok(mut guard) = pool_mut.portal_closed_reason.lock() {
+                                *guard = Some(r);
+                            }
+                        }
+                        pool_mut.portal_closed.store(true, Ordering::SeqCst);
+                        for slot in &mut pool_mut.slots {
+                            slot.on_state_change(StreamLifecycleState::Closed);
+                        }
+                        pool_mut.try_resolve_pending();
+                    }
                 }
-                pool_mut.try_resolve_pending();
-            }
-            PwCommand::Shutdown { reply } => {
-                let mut pool_mut = pool.borrow_mut();
-                for slot in &mut pool_mut.slots {
-                    slot.on_state_change(StreamLifecycleState::Closed);
+                PwCommand::Shutdown { reply } => {
+                    if let Ok(mut pool_mut) = pool.try_borrow_mut() {
+                        for slot in &mut pool_mut.slots {
+                            slot.on_state_change(StreamLifecycleState::Closed);
+                        }
+                        pool_mut.fail_all_pending(FrameCaptureError::SessionClosed(
+                            "Session stopped by caller".into(),
+                        ));
+                    }
+                    let _ = reply.send(());
+                    mainloop.quit();
                 }
-                pool_mut.fail_all_pending(FrameCaptureError::SessionClosed(
-                    "Session stopped by caller".into(),
-                ));
-                drop(pool_mut);
-                let _ = reply.send(());
-                mainloop.quit();
-            }
+            });
         }
     });
 
@@ -710,91 +782,108 @@ fn create_and_connect_stream<'c>(
     let listener = stream
         .add_local_listener_with_user_data(user_data)
         .state_changed(|_, data, _old, new_state| {
-            let mapped = match new_state {
-                StreamState::Unconnected => StreamLifecycleState::Closed,
-                StreamState::Connecting => StreamLifecycleState::Connecting,
-                StreamState::Paused => StreamLifecycleState::Paused,
-                StreamState::Streaming => StreamLifecycleState::Streaming,
-                StreamState::Error(msg) => StreamLifecycleState::Error(msg),
-            };
-            let mut pool = data.pool.borrow_mut();
-            if let Some(slot) = pool.slot_mut(data.node_id) {
-                slot.on_state_change(mapped);
-            }
-            pool.try_resolve_pending();
+            let pool_rc = Rc::clone(&data.pool);
+            let stream_node_id = data.node_id;
+            guard_ffi_callback(Some(&pool_rc), Some(stream_node_id), || {
+                let mapped = match new_state {
+                    StreamState::Unconnected => StreamLifecycleState::Closed,
+                    StreamState::Connecting => StreamLifecycleState::Connecting,
+                    StreamState::Paused => StreamLifecycleState::Paused,
+                    StreamState::Streaming => StreamLifecycleState::Streaming,
+                    StreamState::Error(msg) => StreamLifecycleState::Error(msg),
+                };
+                if let Ok(mut pool) = data.pool.try_borrow_mut() {
+                    if let Some(slot) = pool.slot_mut(data.node_id) {
+                        slot.on_state_change(mapped);
+                    }
+                    pool.try_resolve_pending();
+                }
+            });
         })
         .param_changed(|stream, data, id, param| {
-            let Some(param) = param else {
-                return;
-            };
-            if id != ParamType::Format.as_raw() {
-                return;
-            }
-
-            let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
-                return;
-            };
-            if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-                return;
-            }
-
-            let mut info = VideoInfoRaw::new();
-            if info.parse(param).is_err() {
-                return;
-            }
-
-            let Some(pixel_format) = PixelFormat::from_spa_video_format(info.format()) else {
-                let mut pool = data.pool.borrow_mut();
-                if let Some(slot) = pool.slot_mut(data.node_id) {
-                    slot.on_state_change(StreamLifecycleState::Error(format!(
-                        "Unsupported negotiated PipeWire pixel format: {:?}",
-                        info.format()
-                    )));
+            let pool_rc = Rc::clone(&data.pool);
+            let stream_node_id = data.node_id;
+            guard_ffi_callback(Some(&pool_rc), Some(stream_node_id), || {
+                if id != ParamType::Format.as_raw() {
+                    return;
                 }
-                pool.try_resolve_pending();
-                return;
-            };
+                let Some(param) = param else {
+                    data.negotiated_format = None;
+                    data.video_info = VideoInfoRaw::new();
+                    return;
+                };
 
-            data.negotiated_format = Some(pixel_format);
-            data.video_info = info;
-
-            // Request CPU-mappable buffers (MemPtr / MemFd) to avoid opaque DMA-BUF frames.
-            if let Ok(buf_bytes) = build_buffers_pod() {
-                if let Some(buf_pod) = Pod::from_bytes(&buf_bytes) {
-                    let _ = stream.update_params(&mut [buf_pod]);
+                let Ok((media_type, media_subtype)) = format_utils::parse_format(param) else {
+                    return;
+                };
+                if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
+                    return;
                 }
-            }
-        })
-        .process(|stream, data| {
-            let Some(format) = data.negotiated_format else {
-                while stream.dequeue_buffer().is_some() {}
-                return;
-            };
 
-            let width = data.video_info.size().width;
-            let height = data.video_info.size().height;
-            if width == 0 || height == 0 {
-                while stream.dequeue_buffer().is_some() {}
-                return;
-            }
-
-            // Drain queued buffers so we keep the freshest frame from the compositor.
-            let mut latest_frame: Option<RawFrame> = None;
-            while let Some(mut buffer) = stream.dequeue_buffer() {
-                if let Some(frame) = extract_cpu_frame(&mut buffer, width, height, format) {
-                    latest_frame = Some(frame);
+                let mut info = VideoInfoRaw::new();
+                if info.parse(param).is_err() {
+                    return;
                 }
-            }
 
-            if let Some(frame) = latest_frame {
-                let mut pool = data.pool.borrow_mut();
-                if let Some(slot) = pool.slot_mut(data.node_id) {
-                    if let Err(err) = slot.on_frame(frame) {
-                        slot.on_state_change(StreamLifecycleState::Error(err.to_string()));
+                let Some(pixel_format) = PixelFormat::from_spa_video_format(info.format()) else {
+                    if let Ok(mut pool) = data.pool.try_borrow_mut() {
+                        if let Some(slot) = pool.slot_mut(data.node_id) {
+                            slot.on_state_change(StreamLifecycleState::Error(format!(
+                                "Unsupported negotiated PipeWire pixel format: {:?}",
+                                info.format()
+                            )));
+                        }
+                        pool.try_resolve_pending();
+                    }
+                    return;
+                };
+
+                data.negotiated_format = Some(pixel_format);
+                data.video_info = info;
+
+                // Request CPU-mappable buffers (MemPtr / MemFd) to avoid opaque DMA-BUF frames.
+                if let Ok(buf_bytes) = build_buffers_pod() {
+                    if let Some(buf_pod) = Pod::from_bytes(&buf_bytes) {
+                        let _ = stream.update_params(&mut [buf_pod]);
                     }
                 }
-                pool.try_resolve_pending();
-            }
+            });
+        })
+        .process(|stream, data| {
+            let pool_rc = Rc::clone(&data.pool);
+            let stream_node_id = data.node_id;
+            guard_ffi_callback(Some(&pool_rc), Some(stream_node_id), || {
+                let Some(format) = data.negotiated_format else {
+                    while stream.dequeue_buffer().is_some() {}
+                    return;
+                };
+
+                let width = data.video_info.size().width;
+                let height = data.video_info.size().height;
+                if width == 0 || height == 0 {
+                    while stream.dequeue_buffer().is_some() {}
+                    return;
+                }
+
+                // Drain queued buffers so we keep the freshest frame from the compositor.
+                let mut latest_frame: Option<RawFrame> = None;
+                while let Some(mut buffer) = stream.dequeue_buffer() {
+                    if let Some(frame) = extract_cpu_frame(&mut buffer, width, height, format) {
+                        latest_frame = Some(frame);
+                    }
+                }
+
+                if let Some(frame) = latest_frame {
+                    if let Ok(mut pool) = data.pool.try_borrow_mut() {
+                        if let Some(slot) = pool.slot_mut(data.node_id) {
+                            if let Err(err) = slot.on_frame(frame) {
+                                slot.on_state_change(StreamLifecycleState::Error(err.to_string()));
+                            }
+                        }
+                        pool.try_resolve_pending();
+                    }
+                }
+            });
         })
         .register()
         .map_err(|e| {
@@ -854,7 +943,9 @@ fn extract_cpu_frame(
             continue;
         };
 
-        let end = offset.checked_add(size)?;
+        let Some(end) = offset.checked_add(size) else {
+            continue;
+        };
         if end > slice.len() {
             continue;
         }
@@ -1065,6 +1156,94 @@ mod tests {
         let err = evaluate_capture_batch(&[s1, s2], &[100, 200]).unwrap_err();
         assert_eq!(err.code(), "STREAM_ERROR");
         assert!(matches!(err, FrameCaptureError::StreamError(_)));
+    }
+
+    #[test]
+    fn guard_ffi_callback_catches_panic_and_marks_stream_error() {
+        let pool = Rc::new(RefCell::new(StreamPool::new(
+            vec![77],
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(None)),
+        )));
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        pool.borrow_mut().pending_captures.push(PendingCapture {
+            deadline: Instant::now() + Duration::from_secs(5),
+            reply: reply_tx,
+        });
+
+        let pool_rc = Rc::clone(&pool);
+        guard_ffi_callback(Some(&pool_rc), Some(77), || {
+            panic!("simulated panic in C FFI callback");
+        });
+
+        let pool_ref = pool.borrow();
+        assert!(matches!(
+            pool_ref.slots[0].state,
+            StreamLifecycleState::Error(_)
+        ));
+        let capture_err = reply_rx.try_recv().unwrap().unwrap_err();
+        assert_eq!(capture_err.code(), "STREAM_ERROR");
+    }
+
+    #[test]
+    fn validate_unique_node_ids_rejects_empty_and_duplicates() {
+        let empty = validate_unique_node_ids(&[]).unwrap_err();
+        assert_eq!(empty.code(), "STREAM_ERROR");
+
+        let dup = validate_unique_node_ids(&[10, 20, 10]).unwrap_err();
+        assert_eq!(dup.code(), "STREAM_ERROR");
+
+        assert!(validate_unique_node_ids(&[10, 20, 30]).is_ok());
+    }
+
+    #[test]
+    fn dynamic_resolution_change_updates_slot_and_encodes_cleanly() {
+        let mut slot = StreamFrameSlot::new(55);
+        slot.on_state_change(StreamLifecycleState::Streaming);
+
+        slot.on_frame(sample_frame(9)).unwrap();
+        assert_eq!(slot.width, 2);
+        assert_eq!(slot.height, 2);
+        let first_png = crate::encoder::encode_png(&slot.snapshot_if_active().unwrap()).unwrap();
+        assert_eq!(&first_png[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Resize to 4x3 with padded stride 20 (16 pixel bytes + 4 padding bytes per row)
+        let resized = RawFrame {
+            width: 4,
+            height: 3,
+            stride: 20,
+            format: PixelFormat::Bgra,
+            data: vec![200; 60],
+        };
+        slot.on_frame(resized).unwrap();
+        assert_eq!(slot.width, 4);
+        assert_eq!(slot.height, 3);
+        assert_eq!(slot.frame_count, 2);
+        let second_png = crate::encoder::encode_png(&slot.snapshot_if_active().unwrap()).unwrap();
+        assert_eq!(&second_png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn damage_driven_static_monitor_survives_repeated_captures() {
+        let mut primary = StreamFrameSlot::new(1);
+        let mut static_secondary = StreamFrameSlot::new(2);
+        primary.on_state_change(StreamLifecycleState::Streaming);
+        static_secondary.on_state_change(StreamLifecycleState::Streaming);
+
+        primary.on_frame(sample_frame(1)).unwrap();
+        static_secondary.on_frame(sample_frame(99)).unwrap();
+
+        for tick in 2..=10u8 {
+            primary.on_frame(sample_frame(tick)).unwrap();
+            let batch = evaluate_capture_batch(
+                &[primary.clone(), static_secondary.clone()],
+                &[1, 2],
+            )
+            .unwrap();
+            assert_eq!(batch[0].1.data[0], tick);
+            assert_eq!(batch[1].1.data[0], 99);
+            assert_eq!(static_secondary.frame_count, 1);
+        }
     }
 }
 

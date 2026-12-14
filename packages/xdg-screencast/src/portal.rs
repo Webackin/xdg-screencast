@@ -61,6 +61,9 @@ pub struct PortalSessionCore {
 impl PortalSessionCore {
     /// Returns the raw PipeWire remote file descriptor, or `-1` once closed.
     pub fn fd(&self) -> i32 {
+        if self.is_closed() {
+            return -1;
+        }
         self.fd_raw.load(Ordering::SeqCst)
     }
 

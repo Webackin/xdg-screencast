@@ -64,7 +64,12 @@ class ScreencastSession {
     }
 
     try {
-      return await this.#capture.captureMonitors();
+      const frames = await this.#capture.captureMonitors();
+      const postCaptureClosedReason = this.#syncPortalClosure();
+      if (postCaptureClosedReason !== undefined) {
+        throw new Error(`[SESSION_CLOSED] ${postCaptureClosedReason}`);
+      }
+      return frames;
     } catch (err) {
       const postFailureClosedReason = this.#syncPortalClosure();
       if (postFailureClosedReason !== undefined) {
@@ -78,13 +83,12 @@ class ScreencastSession {
   async getStatus() {
     this.#syncPortalClosure();
     const portalStatus = this.#portal.getStatus();
-    const streams =
-      this.#closed || portalStatus.portalClosed
-        ? []
-        : await this.#capture.getStreamsStatus();
+    const closed =
+      this.#closed || portalStatus.portalClosed || this.#capture.isClosed;
+    const streams = closed ? [] : await this.#capture.getStreamsStatus();
 
     return {
-      active: !this.#closed && portalStatus.active,
+      active: !closed && portalStatus.active,
       portalClosed: portalStatus.portalClosed,
       closedReason: portalStatus.closedReason,
       restoreToken: portalStatus.restoreToken,
@@ -95,17 +99,15 @@ class ScreencastSession {
   /** Disconnects PipeWire streams and closes the ScreenCast portal session. Idempotent. */
   async close() {
     this.#closed = true;
-    const captureClose = this.#capture.close();
-    const portalClose = this.#portal.close();
-    const [captureResult, portalResult] = await Promise.allSettled([
-      captureClose,
-      portalClose,
-    ]);
-    if (portalResult.status === 'rejected') {
-      throw portalResult.reason;
+    let captureError;
+    try {
+      await this.#capture.close();
+    } catch (err) {
+      captureError = err;
     }
-    if (captureResult.status === 'rejected') {
-      throw captureResult.reason;
+    await this.#portal.close();
+    if (captureError !== undefined) {
+      throw captureError;
     }
   }
 }
@@ -166,7 +168,7 @@ async function startSession(options) {
     if (activeSession) {
       const prev = activeSession;
       activeSession = null;
-      await closeActiveSession(prev);
+      await closeActiveSession(prev).catch(() => {});
     } else if (activeClosePromise) {
       await activeClosePromise.catch(() => {});
     }

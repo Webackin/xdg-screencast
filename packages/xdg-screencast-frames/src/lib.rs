@@ -13,7 +13,8 @@ use napi_derive::napi;
 use crate::encoder::encode_png;
 use crate::error::FrameCaptureError;
 use crate::stream::{
-    dup_pipewire_fd, PipeWireManager, StreamStatusSnapshot, DEFAULT_CAPTURE_TIMEOUT,
+    dup_pipewire_fd, validate_unique_node_ids, PipeWireManager, StreamStatusSnapshot,
+    DEFAULT_CAPTURE_TIMEOUT,
 };
 
 #[napi(object)]
@@ -184,12 +185,8 @@ pub fn connect_streams(
     streams: Vec<StreamDescriptor>,
     options: Option<ConnectOptions>,
 ) -> napi::Result<PipeWireCapture> {
-    if streams.is_empty() {
-        return Err(FrameCaptureError::StreamError(
-            "Cannot connect PipeWire streams: streams list is empty".into(),
-        )
-        .into());
-    }
+    let node_ids: Vec<u32> = streams.iter().map(|s| s.node_id).collect();
+    validate_unique_node_ids(&node_ids)?;
 
     let capture_timeout = match options.and_then(|o| o.capture_timeout_ms) {
         Some(0) => {
@@ -203,7 +200,6 @@ pub fn connect_streams(
     };
 
     let owned_fd = dup_pipewire_fd(fd)?;
-    let node_ids: Vec<u32> = streams.iter().map(|s| s.node_id).collect();
     let meta_by_id: HashMap<u32, StreamDescriptor> =
         streams.into_iter().map(|s| (s.node_id, s)).collect();
 
